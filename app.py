@@ -5,23 +5,25 @@ import tempfile
 import os
 import base64
 import imageio
+import math
 
-st.set_page_config(page_title="DRS System", layout="wide")
+st.set_page_config(page_title="DRS System - Visual Edge", layout="wide")
 
 def add_bg_image():
-    with open("cri.jfif", "rb") as f:
-        data = base64.b64encode(f.read()).decode()
-    st.markdown(f"""
-    <style>
-    .stApp {{
-        background-image: url("data:image/jpeg;base64,{data}");
-        background-size: cover;
-        background-position: center;
-        background-repeat: no-repeat;
-    }}
-    h1 {{ color: yellow !important; text-shadow: 2px 2px 4px black; }}
-    </style>
-    """, unsafe_allow_html=True)
+    if os.path.exists("cri.jfif"):
+        with open("cri.jfif", "rb") as f:
+            data = base64.b64encode(f.read()).decode()
+        st.markdown(f"""
+        <style>
+        .stApp {{
+            background-image: url("data:image/jpeg;base64,{data}");
+            background-size: cover;
+            background-position: center;
+            background-repeat: no-repeat;
+        }}
+        h1 {{ color: yellow !important; text-shadow: 2px 2px 4px black; }}
+        </style>
+        """, unsafe_allow_html=True)
 
 def draw_3d_stumps(frame, stump_x, stump_y1, stump_y2):
     shadow_offset = 8
@@ -35,72 +37,81 @@ def draw_3d_stumps(frame, stump_x, stump_y1, stump_y2):
         cv2.line(frame, (sx-2, stump_y1), (sx-2, stump_y2), (200,200,255), 2)
     cv2.line(frame, (stump_x-22, stump_y1),
              (stump_x+22, stump_y1), (255,220,100), 4)
-    cv2.line(frame, (stump_x-20+shadow_offset, stump_y1+shadow_offset),
-             (stump_x+20+shadow_offset, stump_y1+shadow_offset), (50,50,50), 3)
     cv2.ellipse(frame, (stump_x, stump_y2+5), (30,8), 0, 0, 180, (100,80,50), -1)
     return frame
 
-def ai_detect_ball(frame, prev_frame=None):
-    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-    blur = cv2.GaussianBlur(gray, (11,11), 0)
+def ai_detect_ball(frame, ball_color="Red Ball", last_pos=None):
     hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
 
-    m1 = cv2.inRange(hsv, np.array([0,80,80]), np.array([15,255,255]))
-    m2 = cv2.inRange(hsv, np.array([160,80,80]), np.array([180,255,255]))
-    m3 = cv2.inRange(hsv, np.array([0,0,180]), np.array([180,40,255]))
-    color_mask = cv2.bitwise_or(cv2.bitwise_or(m1, m2), m3)
-
-    if prev_frame is not None:
-        prev_gray = cv2.cvtColor(prev_frame, cv2.COLOR_BGR2GRAY)
-        prev_blur = cv2.GaussianBlur(prev_gray, (11,11), 0)
-        diff = cv2.absdiff(blur, prev_blur)
-        _, motion_mask = cv2.threshold(diff, 25, 255, cv2.THRESH_BINARY)
-        combined = cv2.bitwise_or(color_mask, motion_mask)
+    if ball_color == "Red Ball":
+        m1 = cv2.inRange(hsv, np.array([0, 120, 70]), np.array([10, 255, 255]))
+        m2 = cv2.inRange(hsv, np.array([170, 120, 70]), np.array([180, 255, 255]))
+        mask = cv2.bitwise_or(m1, m2)
     else:
-        combined = color_mask
+        mask = cv2.inRange(hsv, np.array([0, 0, 200]), np.array([180, 35, 255]))
 
-    k = np.ones((3,3), np.uint8)
-    combined = cv2.morphologyEx(combined, cv2.MORPH_OPEN, k)
-    combined = cv2.morphologyEx(combined, cv2.MORPH_CLOSE, k)
+    k = np.ones((5, 5), np.uint8)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, k)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, k)
 
-    contours, _ = cv2.findContours(
-        combined, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
-    ball_candidates = []
+    best_ball = None
+    best_score = 0
+
     for c in contours:
         area = cv2.contourArea(c)
-        if 20 < area < 2000:
-            (x, y, w, h) = cv2.boundingRect(c)
-            aspect = w/max(h,1)
-            if 0.5 <= aspect <= 2.0:
-                cx, cy = x+w//2, y+h//2
-                confidence = min(100, int(area/10))
-                ball_candidates.append((cx, cy, confidence))
+        if 30 < area < 600:
+            perimeter = cv2.arcLength(c, True)
+            if perimeter == 0:
+                continue
+            circularity = 4 * math.pi * (area / (perimeter * perimeter))
+            if circularity < 0.6:
+                continue
+            (x, y), radius = cv2.minEnclosingCircle(c)
+            cx, cy = int(x), int(y)
 
-    if ball_candidates:
-        ball_candidates.sort(key=lambda x: x[2], reverse=True)
-        return ball_candidates[0]
-    return None
+            if last_pos is not None:
+                dist = math.hypot(cx - last_pos[0], cy - last_pos[1])
+                if dist > 65:
+                    continue
+
+            if circularity > best_score:
+                best_score = circularity
+                best_ball = (cx, cy)
+
+    return best_ball
+
+def detect_visual_edge(trail, angle_threshold=22):
+    """
+    শব্দ ছাড়াই বলের গতিপথের হঠাৎ দিক পরিবর্তন (deflection) দেখে 
+    ব্যাটে লেগেছে কি না তা নির্ণয় করে।
+    """
+    if len(trail) < 5:
+        return False, 0.0
+    p1, p2, p3 = trail[-5], trail[-3], trail[-1]
+    v1 = (p2[0] - p1[0], p2[1] - p1[1])
+    v2 = (p3[0] - p2[0], p3[1] - p2[1])
+
+    mag1 = math.hypot(*v1)
+    mag2 = math.hypot(*v2)
+    if mag1 < 3 or mag2 < 3:
+        return False, 0.0
+
+    dot = v1[0]*v2[0] + v1[1]*v2[1]
+    cos_angle = max(-1.0, min(1.0, dot / (mag1 * mag2)))
+    angle = math.degrees(math.acos(cos_angle))
+
+    return angle >= angle_threshold, round(angle, 1)
 
 add_bg_image()
 
 st.markdown("""
 <style>
-@media (max-width: 768px) {
-    .stApp { padding: 0px; }
-    h1 { font-size: 1.5em !important; }
-    .stButton button { width: 100%; font-size: 1.2em; padding: 15px; }
-    .stSlider { width: 100%; }
-    .stFileUploader { width: 100%; }
-    .stMetric { font-size: 0.8em; }
-}
 .stButton button {
     background: linear-gradient(45deg, #1a6b1a, #2da82d);
     color: white; border: none;
     border-radius: 10px; font-weight: bold;
-}
-.stProgress > div > div {
-    background: linear-gradient(45deg, #ff4444, #ff8800);
 }
 section[data-testid="stSidebar"] {
     background: rgba(0,0,0,0.7) !important;
@@ -116,14 +127,14 @@ section[data-testid="stSidebar"] * {
 </style>
 """, unsafe_allow_html=True)
 
-st.title("🏏 HAWKEYE DRS SYSTEM")
+st.title("🏏 HAWKEYE DRS SYSTEM (Clean Visual Edge)")
 
 st.sidebar.header("Settings")
 ball_color = st.sidebar.radio("Ball Color:", ["Red Ball", "White Ball"])
 stump_x = st.sidebar.slider("Stumps X", 100, 700, 350)
 stump_y1 = st.sidebar.slider("Stumps Top", 50, 300, 150)
 stump_y2 = st.sidebar.slider("Stumps Bottom", 200, 500, 380)
-sensitivity = st.sidebar.slider("Ball Size", 10, 200, 30)
+edge_sensitivity = st.sidebar.slider("Edge Deflection Angle (°)", 10, 60, 22)
 
 uploaded = st.file_uploader("Cricket video upload করুন", type=["mp4","avi","mov"])
 
@@ -132,133 +143,100 @@ if uploaded is not None:
     tfile.write(uploaded.read())
     tfile.close()
 
-    st.success("🤖 AI Analyzing...")
+    st.success("🤖 AI Analyzing Video (No Audio Needed)...")
     cap = cv2.VideoCapture(tfile.name)
     trail = []
-    pitch_point = None
-    impact_point = None
     predicted = []
     key_frames = []
     out_count = 0
     not_out_count = 0
+    edge_detected = False
+    max_deflection = 0.0
+    last_pos = None
+
     total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     progress = st.progress(0)
     count = 0
-    prev_frame = None
 
     while True:
         ret, frame = cap.read()
         if not ret:
             break
         count += 1
-        progress.progress(min(count/total, 1.0))
+        if total > 0:
+            progress.progress(min(count/total, 1.0))
         frame = cv2.resize(frame, (720, 480))
-
         frame = draw_3d_stumps(frame, stump_x, stump_y1, stump_y2)
 
-        ball = ai_detect_ball(frame, prev_frame)
+        ball = ai_detect_ball(frame, ball_color=ball_color, last_pos=last_pos)
         ball_found = False
 
         if ball:
-            cx, cy, confidence = ball
+            cx, cy = ball
+            last_pos = (cx, cy)
             ball_found = True
             trail.append((cx, cy))
-            if len(trail) > 60:
+            if len(trail) > 40:
                 trail.pop(0)
-            if len(trail) == 6:
-                pitch_point = (cx, cy)
-            if len(trail) == 18:
-                impact_point = (cx, cy)
-            if len(trail) >= 6:
+
+            # শব্দ ছাড়াই ব্যাটে লেগেছে কি না (Visual Deflection) চেক করা
+            is_edge, angle = detect_visual_edge(trail, angle_threshold=edge_sensitivity)
+            if angle > max_deflection:
+                max_deflection = angle
+            if is_edge:
+                edge_detected = True
+
+            # কোনো লাল বা হলুদ দাগ ছাড়াই শুধু পরিষ্কার প্রেডিকশন ক্যালকুলেশন
+            if len(trail) >= 5:
                 last = trail[-1]
                 prev = trail[-3]
-                dx = last[0]-prev[0]
-                dy = last[1]-prev[1]
+                dx = last[0] - prev[0]
+                dy = last[1] - prev[1]
                 predicted = []
-                for s in range(1, 12):
-                    px = int(last[0]+dx*s)
-                    py = int(last[1]+dy*s)
+                for s in range(1, 14):
+                    px = int(last[0] + dx * s)
+                    py = int(last[1] + dy * s)
                     if 0 <= px < 720 and 0 <= py < 480:
                         predicted.append((px, py))
-            for i in range(1, len(trail)):
-                cv2.line(frame, trail[i-1], trail[i], (0,220,255), 2)
-            cv2.circle(frame, (cx,cy), 14, (0,180,255), -1)
-            cv2.putText(frame, "AI:"+str(confidence)+"%",
-                (cx+15, cy-10), cv2.FONT_HERSHEY_SIMPLEX,
-                0.6, (0,255,255), 2)
-
-        if pitch_point:
-            cv2.circle(frame, pitch_point, 12, (0,255,255), -1)
-            cv2.putText(frame, "PITCH",
-                (pitch_point[0]+14, pitch_point[1]+5),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0,255,255), 2)
-
-        if impact_point:
-            cv2.circle(frame, impact_point, 14, (0,0,255), -1)
-            cv2.putText(frame, "IMPACT",
-                (impact_point[0]+14, impact_point[1]+5),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0,50,255), 2)
-
-        if predicted:
-            for i in range(len(predicted)-1):
-                cv2.line(frame, predicted[i], predicted[i+1], (0,255,0), 2)
-            for pt in predicted:
-                cv2.circle(frame, pt, 5, (0,255,0), -1)
 
         hitting = any(
             stump_x-32 <= pt[0] <= stump_x+32 and
             stump_y1 <= pt[1] <= stump_y2
-            for pt in predicted)
+            for pt in predicted
+        )
 
         if ball_found:
             if hitting:
                 out_count += 1
-                cv2.rectangle(frame, (0,0), (720,90), (0,0,180), -1)
-                cv2.putText(frame, "OUT! LBW!", (180,65),
-                    cv2.FONT_HERSHEY_SIMPLEX, 2.5, (255,255,255), 5)
             else:
                 not_out_count += 1
-                cv2.rectangle(frame, (0,0), (720,90), (0,150,0), -1)
-                cv2.putText(frame, "NOT OUT!", (180,65),
-                    cv2.FONT_HERSHEY_SIMPLEX, 2.5, (255,255,255), 5)
 
-        if count % 6 == 0 and ball_found:
+        if count % 6 == 0:
             key_frames.append(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
-
-        prev_frame = frame.copy()
 
     cap.release()
     os.unlink(tfile.name)
 
     st.markdown("---")
-    c1, c2, c3 = st.columns(3)
+    c1, c2, c3, c4 = st.columns(4)
     c1.metric("Total Frames", total)
-    c2.metric("OUT", out_count)
-    c3.metric("NOT OUT", not_out_count)
+    c2.metric("Visual Edge", "YES (Bat Hit)" if edge_detected else "NO")
+    c3.metric("Max Deflection", f"{max_deflection}°")
+    c4.metric("Stump Hits (Frames)", out_count)
 
-    if out_count > not_out_count:
+    # সিদ্ধান্ত: ব্যাটে লাগলে LBW হয় না (Not Out), না লাগলে স্টাম্প হিট করলে OUT
+    if edge_detected:
+        st.warning("# 🏏 EDGE DETECTED! (ব্যাটে লেগেছে - Visual Deflection)")
+    elif out_count > 0:
         st.error("# 🔴 OUT! LBW!")
     else:
         st.success("# ✅ NOT OUT!")
 
     if key_frames:
-        st.subheader("🎬 Ball Tracking")
+        st.subheader("🎬 Clean Video Preview (লাল-হলুদ দাগ ছাড়া)")
         cols = st.columns(3)
         for i, col in enumerate(cols):
             if i < len(key_frames):
-                idx = i*(len(key_frames)//3)
-                col.image(key_frames[idx], width=400)
-
-        st.markdown("---")
-        st.subheader("🎬 Slow Motion Replay")
-        slow_speed = st.slider("Slow Motion Speed", 1, 10, 3)
-        slow_frames = []
-        for f in key_frames:
-            for _ in range(slow_speed):
-                slow_frames.append(f)
-        gif_path = tempfile.NamedTemporaryFile(delete=False, suffix=".gif")
-        imageio.mimsave(gif_path.name, slow_frames, fps=10)
-        with open(gif_path.name, "rb") as f:
-            gif_data = f.read()
-        st.image(gif_data, caption="Slow Motion Replay", width=600)
-        os.unlink(gif_path.name)
+                idx = i * max(1, (len(key_frames) // 3))
+                if idx < len(key_frames):
+                    col.image(key_frames[idx], width=400)
