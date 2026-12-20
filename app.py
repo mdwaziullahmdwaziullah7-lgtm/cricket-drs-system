@@ -4,7 +4,6 @@ import numpy as np
 import tempfile
 import os
 import base64
-import imageio
 import math
 
 st.set_page_config(page_title="DRS System - Visual Edge", layout="wide")
@@ -24,21 +23,6 @@ def add_bg_image():
         h1 {{ color: yellow !important; text-shadow: 2px 2px 4px black; }}
         </style>
         """, unsafe_allow_html=True)
-
-def draw_3d_stumps(frame, stump_x, stump_y1, stump_y2):
-    shadow_offset = 8
-    for sx in [stump_x-18, stump_x, stump_x+18]:
-        cv2.line(frame,
-                (sx+shadow_offset, stump_y1+shadow_offset),
-                (sx+shadow_offset, stump_y2+shadow_offset),
-                (50,50,50), 6)
-    for sx in [stump_x-18, stump_x, stump_x+18]:
-        cv2.line(frame, (sx, stump_y1), (sx, stump_y2), (255,255,255), 5)
-        cv2.line(frame, (sx-2, stump_y1), (sx-2, stump_y2), (200,200,255), 2)
-    cv2.line(frame, (stump_x-22, stump_y1),
-             (stump_x+22, stump_y1), (255,220,100), 4)
-    cv2.ellipse(frame, (stump_x, stump_y2+5), (30,8), 0, 0, 180, (100,80,50), -1)
-    return frame
 
 def ai_detect_ball(frame, ball_color="Red Ball", last_pos=None):
     hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
@@ -83,10 +67,6 @@ def ai_detect_ball(frame, ball_color="Red Ball", last_pos=None):
     return best_ball
 
 def detect_visual_edge(trail, angle_threshold=22):
-    """
-    শব্দ ছাড়াই বলের গতিপথের হঠাৎ দিক পরিবর্তন (deflection) দেখে 
-    ব্যাটে লেগেছে কি না তা নির্ণয় করে।
-    """
     if len(trail) < 5:
         return False, 0.0
     p1, p2, p3 = trail[-5], trail[-3], trail[-1]
@@ -127,7 +107,7 @@ section[data-testid="stSidebar"] * {
 </style>
 """, unsafe_allow_html=True)
 
-st.title("🏏 HAWKEYE DRS SYSTEM (Clean Visual Edge)")
+st.title("🏏 HAWKEYE DRS SYSTEM")
 
 st.sidebar.header("Settings")
 ball_color = st.sidebar.radio("Ball Color:", ["Red Ball", "White Ball"])
@@ -136,14 +116,14 @@ stump_y1 = st.sidebar.slider("Stumps Top", 50, 300, 150)
 stump_y2 = st.sidebar.slider("Stumps Bottom", 200, 500, 380)
 edge_sensitivity = st.sidebar.slider("Edge Deflection Angle (°)", 10, 60, 22)
 
-uploaded = st.file_uploader("Cricket video upload করুন", type=["mp4","avi","mov"])
+uploaded = st.file_uploader("Cricket video upload করুন", type=["mp4", "avi", "mov"])
 
 if uploaded is not None:
     tfile = tempfile.NamedTemporaryFile(delete=False, suffix=".mp4")
     tfile.write(uploaded.read())
     tfile.close()
 
-    st.success("🤖 AI Analyzing Video (No Audio Needed)...")
+    st.success("🤖 AI Analyzing Video...")
     cap = cv2.VideoCapture(tfile.name)
     trail = []
     predicted = []
@@ -164,9 +144,8 @@ if uploaded is not None:
             break
         count += 1
         if total > 0:
-            progress.progress(min(count/total, 1.0))
+            progress.progress(min(count / total, 1.0))
         frame = cv2.resize(frame, (720, 480))
-        frame = draw_3d_stumps(frame, stump_x, stump_y1, stump_y2)
 
         ball = ai_detect_ball(frame, ball_color=ball_color, last_pos=last_pos)
         ball_found = False
@@ -179,14 +158,12 @@ if uploaded is not None:
             if len(trail) > 40:
                 trail.pop(0)
 
-            # শব্দ ছাড়াই ব্যাটে লেগেছে কি না (Visual Deflection) চেক করা
             is_edge, angle = detect_visual_edge(trail, angle_threshold=edge_sensitivity)
             if angle > max_deflection:
                 max_deflection = angle
             if is_edge:
                 edge_detected = True
 
-            # কোনো লাল বা হলুদ দাগ ছাড়াই শুধু পরিষ্কার প্রেডিকশন ক্যালকুলেশন
             if len(trail) >= 5:
                 last = trail[-1]
                 prev = trail[-3]
@@ -200,7 +177,7 @@ if uploaded is not None:
                         predicted.append((px, py))
 
         hitting = any(
-            stump_x-32 <= pt[0] <= stump_x+32 and
+            stump_x - 32 <= pt[0] <= stump_x + 32 and
             stump_y1 <= pt[1] <= stump_y2
             for pt in predicted
         )
@@ -224,16 +201,15 @@ if uploaded is not None:
     c3.metric("Max Deflection", f"{max_deflection}°")
     c4.metric("Stump Hits (Frames)", out_count)
 
-    # সিদ্ধান্ত: ব্যাটে লাগলে LBW হয় না (Not Out), না লাগলে স্টাম্প হিট করলে OUT
     if edge_detected:
-        st.warning("# 🏏 EDGE DETECTED! (ব্যাটে লেগেছে - Visual Deflection)")
+        st.warning("# 🏏 EDGE DETECTED! (ব্যাটে লেগেছে)")
     elif out_count > 0:
         st.error("# 🔴 OUT! LBW!")
     else:
         st.success("# ✅ NOT OUT!")
 
     if key_frames:
-        st.subheader("🎬 Clean Video Preview (লাল-হলুদ দাগ ছাড়া)")
+        st.subheader("🎬 Video Preview")
         cols = st.columns(3)
         for i, col in enumerate(cols):
             if i < len(key_frames):
