@@ -1,218 +1,134 @@
-import streamlit as st
-import cv2
-import numpy as np
-import tempfile
-import os
-import base64
-import math
-
-st.set_page_config(page_title="DRS System - Visual Edge", layout="wide")
-
-def add_bg_image():
-    if os.path.exists("cri.jfif"):
-        with open("cri.jfif", "rb") as f:
-            data = base64.b64encode(f.read()).decode()
-        st.markdown(f"""
-        <style>
-        .stApp {{
-            background-image: url("data:image/jpeg;base64,{data}");
-            background-size: cover;
-            background-position: center;
-            background-repeat: no-repeat;
-        }}
-        h1 {{ color: yellow !important; text-shadow: 2px 2px 4px black; }}
-        </style>
-        """, unsafe_allow_html=True)
-
-def ai_detect_ball(frame, ball_color="Red Ball", last_pos=None):
-    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
-
-    if ball_color == "Red Ball":
-        m1 = cv2.inRange(hsv, np.array([0, 120, 70]), np.array([10, 255, 255]))
-        m2 = cv2.inRange(hsv, np.array([170, 120, 70]), np.array([180, 255, 255]))
-        mask = cv2.bitwise_or(m1, m2)
-    else:
-        mask = cv2.inRange(hsv, np.array([0, 0, 200]), np.array([180, 35, 255]))
-
-    k = np.ones((5, 5), np.uint8)
-    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, k)
-    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, k)
-
-    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-
-    best_ball = None
-    best_score = 0
-
-    for c in contours:
-        area = cv2.contourArea(c)
-        if 30 < area < 600:
-            perimeter = cv2.arcLength(c, True)
-            if perimeter == 0:
-                continue
-            circularity = 4 * math.pi * (area / (perimeter * perimeter))
-            if circularity < 0.6:
-                continue
-            (x, y), radius = cv2.minEnclosingCircle(c)
-            cx, cy = int(x), int(y)
-
-            if last_pos is not None:
-                dist = math.hypot(cx - last_pos[0], cy - last_pos[1])
-                if dist > 65:
-                    continue
-
-            if circularity > best_score:
-                best_score = circularity
-                best_ball = (cx, cy)
-
-    return best_ball
-
-def detect_visual_edge(trail, angle_threshold=22):
-    if len(trail) < 5:
-        return False, 0.0
-    p1, p2, p3 = trail[-5], trail[-3], trail[-1]
-    v1 = (p2[0] - p1[0], p2[1] - p1[1])
-    v2 = (p3[0] - p2[0], p3[1] - p2[1])
-
-    mag1 = math.hypot(*v1)
-    mag2 = math.hypot(*v2)
-    if mag1 < 3 or mag2 < 3:
-        return False, 0.0
-
-    dot = v1[0]*v2[0] + v1[1]*v2[1]
-    cos_angle = max(-1.0, min(1.0, dot / (mag1 * mag2)))
-    angle = math.degrees(math.acos(cos_angle))
-
-    return angle >= angle_threshold, round(angle, 1)
-
-add_bg_image()
-
-st.markdown("""
-<style>
-.stButton button {
-    background: linear-gradient(45deg, #1a6b1a, #2da82d);
-    color: white; border: none;
-    border-radius: 10px; font-weight: bold;
+// Tracking coordinates are in the original review grid (720 x 480).
+// Estimate translation by matching small blocks in different parts of the image.
+function motion(now,old){
+  if(!old)return {dx:0,dy:0,cut:false};
+  let error=0;
+  for(let y=40;y<452;y+=9)for(let x=30;x<700;x+=9)
+    error+=Math.abs(now[y*720+x]-old[y*720+x]);
+  if(error<9000)return {dx:0,dy:0,cut:false};
+  const shifts=[];
+  for(let y=70;y<440;y+=80)for(let x=90;x<680;x+=110){
+    const center=y*720+x;
+    function loss(dx,dy){
+      let sum=0;
+      for(let j=-12;j<=12;j+=4)for(let i=-12;i<=12;i+=4){
+        const k=center+j*720+i;
+        sum+=Math.abs(now[k]-old[k-dy*720-dx]);
+      }
+      return sum;
+    }
+    const base=loss(0,0);
+    if(base<180)continue;
+    let min=base,bx=0,by=0;
+    for(let j=-18;j<=18;j+=3)for(let i=-18;i<=18;i+=3){
+      const e=loss(i,j);
+      if(e<min){min=e;bx=i;by=j}
+    }
+    const u=bx,v=by;
+    for(let j=v-2;j<=v+2;j++)for(let i=u-2;i<=u+2;i++){
+      const e=loss(i,j);
+      if(e<min){min=e;bx=i;by=j}
+    }
+    if(min<base*.65&&min<540)shifts.push([bx,by]);
+  }
+  const median=k=>shifts.map(a=>a[k]).sort((a,b)=>a-b)[shifts.length>>1];
+  const cut=error>70000||(error>82500&&shifts.length<6);
+  return {error,dx:!cut&&shifts.length>=5?median(0):0,dy:!cut&&shifts.length>=5?median(1):0,cut};
 }
-section[data-testid="stSidebar"] {
-    background: rgba(0,0,0,0.7) !important;
+function candidates(gray,bgr,type,prev,m){
+  const found=[];
+  const dark=type==='Red'||type==='Tape Tennis';
+  const light=type!=='Red';
+  for(let y=43;y<467;y++)for(let x=13;x<707;x++){
+    const i=y*720+x,z=gray[i],sign=dark&&z<132?-1:1;
+    if(sign===1&&(!light||z<130))continue;
+    if((z-gray[i-1])*sign<0||(z-gray[i+1])*sign<=0||
+      (z-gray[i-720])*sign<0||(z-gray[i+720])*sign<=0)continue;
+    const b=bgr[3*i],g=bgr[3*i+1],r=bgr[3*i+2];
+    if(sign>0){
+      if(type==='Pink'?(r-g<28||r-b<2):type==='Tennis'?(g-b<28||r-b<15):Math.max(r,g,b)-Math.min(r,g,b)>64)continue;
+    }else if(g-r>19||b-r>24)continue;
+    const old=i-m.dy*720-m.dx;
+    const delta=prev?sign*(z-prev[old]):0;
+    if(delta<4&&prev&&Math.abs(z-prev[i])>12)continue;
+    for(const d of [4,6,10,15,22]){
+      if(x<=d||x>=719-d||y>=479-d)continue;
+      const a=Math.round(d*.707),h=d*720;
+      let total=0,hits=0,warm=0,lo=255,hi=0;
+      for(const k of [-d,d,-h,h,-721*a,721*a,-719*a,719*a]){
+        const contrast=sign*(z-gray[i+k]);
+        lo=Math.min(lo,gray[i+k]);hi=Math.max(hi,gray[i+k]);if(bgr[3*(i+k)+2]-bgr[3*(i+k)]>16)warm++;total+=contrast;if(contrast>26)hits++;
+      }
+      if(hits<7||total<290)continue;
+      if(sign<0&&r-g<34&&(warm<6||hi-lo>51||d>5||r<b+8))continue;
+      const score=Math.min(1,total/850)*.55+hits*.035+Math.min(.17,Math.max(0,delta)/410);
+      found.push({x,y,r:d,score,delta});break;
+    }
+  }
+  const result=[];
+  for(const c of found.sort((a,b)=>b.score-a.score)){
+    if(result.every(p=>Math.hypot(c.x-p.x,c.y-p.y)>Math.max(6,c.r,p.r)))result.push(c);
+    if(result.length===14)break;
+  }
+  return result;
 }
-section[data-testid="stSidebar"] * {
-    color: white !important;
+// Keep multiple hypotheses and allow brief gaps. Never add invented points.
+function bestPath(rows,from,to){
+  let pool=[],best=[],value=0;
+  for(let n=from;n<=to;n++){
+    const row=rows[n-1];
+    if(row.cut)pool=[];
+    pool=pool.filter(s=>n-s.p.n<=5);
+    const next=[];
+    for(const point of row.list){
+      const p={...point,n,X:point.x-row.sx,Y:point.y-row.sy};
+      let win={p,path:[p],weight:p.score,vx:0,vy:0};
+      for(const s of pool){
+        const q=s.p,gap=n-q.n,dx=p.X-q.X,dy=p.Y-q.Y;
+        const dist=Math.hypot(dx,dy);
+        if(s.path.length===1&&(Math.hypot(p.x-q.x,p.y-q.y)<2||gap>2))continue;
+        if(dist>gap*75||p.r/q.r>2.6||q.r/p.r>2.6)continue;
+        const err=Math.hypot(dx/gap-s.vx,dy/gap-s.vy);
+        if(gap>2&&Math.hypot(p.x-q.x,p.y-q.y)>Math.max(80,2*gap*Math.hypot(s.vx,s.vy)))continue;
+        if(s.path.length>1&&dist>2&&err>15+Math.hypot(s.vx,s.vy)*.5)continue;
+        if(s.path.length===1&&dist>gap*35&&p.r<=4)continue;
+        const weight=s.weight+p.score-.13*(gap-1)-.03*err-.1*Math.abs(p.r-q.r);
+        if(weight>win.weight)win={p,path:[...s.path,p],weight,vx:dist<2?s.vx:dx/gap,vy:dist<2?s.vy:dy/gap};
+      }
+      next.push(win);
+      const first=win.path[0],travel=Math.hypot(p.X-first.X,p.Y-first.Y);
+      const moving=win.path.filter(k=>k.delta>=12).length;
+      const rank=win.weight*Math.min(1,travel/(10*p.r))*Math.min(1,moving/4);
+      if(win.path.length>=3&&moving>=2&&travel>6&&rank>value){best=win.path;value=rank}
+    }
+    pool.push(...next);
+  }
+  return best;
 }
-.stMetric {
-    background: rgba(0,0,0,0.6);
-    border-radius: 10px; padding: 10px;
-    border: 1px solid rgba(255,255,255,0.2);
+class Tracker {
+  constructor(type){
+    this.type=type;this.rows=[];this.count=0;this.sx=0;this.sy=0;
+    this.frame=new cv.Mat();this.gray=new cv.Mat();this.rgb=new cv.Mat();
+  }
+  dispose(){for(const m of [this.frame,this.gray,this.rgb])m.delete()}
+  process(source,target){
+    const input=source.data?new cv.Mat(source.h*3/2,source.w,cv.CV_8UC1):cv.imread(source);
+    try{
+      if(source.data)input.data.set(source.data);
+      cv.cvtColor(input,this.rgb,source.data?cv.COLOR_YUV2BGR_I420:cv.COLOR_RGBA2BGR);
+      cv.resize(this.rgb,this.frame,new cv.Size(720,480));
+    }finally{input.delete()}
+    cv.cvtColor(this.frame,this.gray,cv.COLOR_BGR2GRAY);
+    const data=this.gray.data;
+    const m=motion(data,this.prev);
+    if(m.cut){this.sx=0;this.sy=0}
+    this.sx+=m.dx;this.sy+=m.dy;
+    const list=candidates(data,this.frame.data,this.type,m.cut?null:this.prev,m);
+    this.rows.push({...m,list,sx:this.sx,sy:this.sy});
+    this.prev=data.slice();this.count++;
+    cv.cvtColor(this.frame,this.rgb,cv.COLOR_BGR2RGB);
+    cv.imshow(target,this.rgb);
+    return true;
+  }
+  longest(){return bestPath(this.rows,1,this.count)}
 }
-</style>
-""", unsafe_allow_html=True)
-
-st.title("🏏 HAWKEYE DRS SYSTEM")
-
-st.sidebar.header("Settings")
-ball_color = st.sidebar.radio("Ball Color:", ["Red Ball", "White Ball"])
-stump_x = st.sidebar.slider("Stumps X", 100, 700, 350)
-stump_y1 = st.sidebar.slider("Stumps Top", 50, 300, 150)
-stump_y2 = st.sidebar.slider("Stumps Bottom", 200, 500, 380)
-edge_sensitivity = st.sidebar.slider("Edge Deflection Angle (°)", 10, 60, 22)
-
-uploaded = st.file_uploader("Cricket video upload করুন", type=["mp4", "avi", "mov"])
-
-if uploaded is not None:
-    tfile = tempfile.NamedTemporaryFile(delete=False, suffix=".mp4")
-    tfile.write(uploaded.read())
-    tfile.close()
-
-    st.success("🤖 AI Analyzing Video...")
-    cap = cv2.VideoCapture(tfile.name)
-    trail = []
-    predicted = []
-    key_frames = []
-    out_count = 0
-    not_out_count = 0
-    edge_detected = False
-    max_deflection = 0.0
-    last_pos = None
-
-    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    progress = st.progress(0)
-    count = 0
-
-    while True:
-        ret, frame = cap.read()
-        if not ret:
-            break
-        count += 1
-        if total > 0:
-            progress.progress(min(count / total, 1.0))
-        frame = cv2.resize(frame, (720, 480))
-
-        ball = ai_detect_ball(frame, ball_color=ball_color, last_pos=last_pos)
-        ball_found = False
-
-        if ball:
-            cx, cy = ball
-            last_pos = (cx, cy)
-            ball_found = True
-            trail.append((cx, cy))
-            if len(trail) > 40:
-                trail.pop(0)
-
-            is_edge, angle = detect_visual_edge(trail, angle_threshold=edge_sensitivity)
-            if angle > max_deflection:
-                max_deflection = angle
-            if is_edge:
-                edge_detected = True
-
-            if len(trail) >= 5:
-                last = trail[-1]
-                prev = trail[-3]
-                dx = last[0] - prev[0]
-                dy = last[1] - prev[1]
-                predicted = []
-                for s in range(1, 14):
-                    px = int(last[0] + dx * s)
-                    py = int(last[1] + dy * s)
-                    if 0 <= px < 720 and 0 <= py < 480:
-                        predicted.append((px, py))
-
-        hitting = any(
-            stump_x - 32 <= pt[0] <= stump_x + 32 and
-            stump_y1 <= pt[1] <= stump_y2
-            for pt in predicted
-        )
-
-        if ball_found:
-            if hitting:
-                out_count += 1
-            else:
-                not_out_count += 1
-
-        if count % 6 == 0:
-            key_frames.append(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
-
-    cap.release()
-    os.unlink(tfile.name)
-
-    st.markdown("---")
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Total Frames", total)
-    c2.metric("Visual Edge", "YES (Bat Hit)" if edge_detected else "NO")
-    c3.metric("Max Deflection", f"{max_deflection}°")
-    c4.metric("Stump Hits (Frames)", out_count)
-
-    if edge_detected:
-        st.warning("# 🏏 EDGE DETECTED! (ব্যাটে লেগেছে)")
-    elif out_count > 0:
-        st.error("# 🔴 OUT! LBW!")
-    else:
-        st.success("# ✅ NOT OUT!")
-
-    if key_frames:
-        st.subheader("🎬 Video Preview")
-        cols = st.columns(3)
-        for i, col in enumerate(cols):
-            if i < len(key_frames):
-                idx = i * max(1, (len(key_frames) // 3))
-                if idx < len(key_frames):
-                    col.image(key_frames[idx], width=400)
